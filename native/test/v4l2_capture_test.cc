@@ -84,8 +84,8 @@ class FakeSys : public vg::Sys {
       }
       case VIDIOC_REQBUFS: {
         auto* r = static_cast<v4l2_requestbuffers*>(arg);
-        s_->memory.assign(r->count,
-                          std::vector<uint8_t>(s_->width * s_->height * 2));
+        s_->memory.assign(
+            r->count, std::vector<uint8_t>(size_t{s_->width} * s_->height * 2));
         return 0;
       }
       case VIDIOC_QUERYBUF: {

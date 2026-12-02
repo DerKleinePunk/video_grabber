@@ -3,6 +3,9 @@
 // measure the decoder; VG_FORMAT=yuyv takes YUYV instead of JPEG.
 //   vg_probe [/dev/video0] [input] [seconds] [output.nv16]
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -17,6 +20,20 @@
 #include "v4l2_capture.h"
 
 namespace {
+
+// Opens a dump file for writing, created 0644 (fopen would ask for 0666
+// and leave it to the umask). The path comes from the user on purpose.
+FILE* CreateOutput(const char* path) {
+  const int fd = ::open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+  if (fd < 0) {
+    return nullptr;
+  }
+  FILE* file = ::fdopen(fd, "wb");
+  if (file == nullptr) {
+    ::close(fd);
+  }
+  return file;
+}
 
 // Single-threaded tool: getenv() is safe here.
 const char* Env(const char* name) {
@@ -94,7 +111,7 @@ int main(int argc, char** argv) {
           ++incomplete;
           if (const char* d = f.jpeg ? nullptr : dump_incomplete) {
             if (incomplete == 3) {
-              if (FILE* o = std::fopen(d, "wb")) {
+              if (FILE* o = CreateOutput(d)) {
                 std::fwrite(f.data, 1, f.stride * f.height, o);
                 std::fclose(o);
                 std::printf("incomplete (%zu bytes) to %s\n", f.bytes, d);
@@ -112,7 +129,7 @@ int main(int argc, char** argv) {
           if (ok) {
             ++decoded;
             if (decoded == 1 && out_path != nullptr) {
-              if (FILE* o = std::fopen(out_path, "wb")) {
+              if (FILE* o = CreateOutput(out_path)) {
                 std::fwrite(jpeg_y.data(), 1, jpeg_y.size(), o);
                 std::fwrite(jpeg_uv.data(), 1, jpeg_uv.size(), o);
                 std::fclose(o);
@@ -131,7 +148,7 @@ int main(int argc, char** argv) {
           std::vector<uint8_t> uv(y.size());
           vg::UyvyToNv16(f.data, f.stride, f.width, f.height, field, y.data(),
                          f.width, uv.data(), f.width, f.packing);
-          if (FILE* o = std::fopen(out_path, "wb")) {
+          if (FILE* o = CreateOutput(out_path)) {
             std::fwrite(y.data(), 1, y.size(), o);
             std::fwrite(uv.data(), 1, uv.size(), o);
             std::fclose(o);
