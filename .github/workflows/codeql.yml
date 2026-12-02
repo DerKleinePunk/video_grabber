@@ -1,0 +1,47 @@
+name: CodeQL
+
+# Security analysis of the native code (C++), including the platform view
+# plugin. Findings show up under Security > Code scanning.
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  analyze:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      # See ci.yml: ivi-homescreen's headers for native/src/grabber_view.cc.
+      - uses: actions/checkout@v7
+        with:
+          repository: toyota-connected/ivi-homescreen
+          ref: 92c2353af8f3d8975d85f53497e795738586258c
+          path: build/ivi-homescreen
+          sparse-checkout: shared/include
+
+      - name: Build dependencies
+        run: sudo apt-get update && sudo apt-get install -y libjpeg-dev libgbm-dev libdrm-dev
+
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: c-cpp
+          build-mode: manual
+          queries: security-extended
+
+      # CodeQL sees what is compiled: the core, the tests, vg_probe and the
+      # plugin's sources (IHS_SOURCE_DIR builds them as objects).
+      - name: Build native code
+        run: |
+          cmake -S native -B build/codeql -DIHS_SOURCE_DIR="$GITHUB_WORKSPACE/build/ivi-homescreen"
+          cmake --build build/codeql
+
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:c-cpp

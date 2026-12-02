@@ -50,10 +50,16 @@ Build output (`libapp.so*`, `build/`, `build-pi/`, `native/build/`) is never com
 ## Static analysis
 
 `tools/analyze.sh` runs what CI runs on every push: `dart format`, `flutter analyze` (strict, see
-`analysis_options.yaml`), `flutter test`, `clang-format`, the native tests, `clang-tidy` (`.clang-tidy`, warnings
-are errors) and `cppcheck`. The platform view plugin is only checked when `IHS_SOURCE_DIR` and `IHS_BUILD_DIR` point
-to ivi-homescreen and its shell build directory, since CI has neither. Tool paths can be set with `FLUTTER`,
-`CLANG_TIDY`, `CLANG_FORMAT` and `CPPCHECK`; `pip install clang-tidy clang-format cppcheck` in a venv is enough.
+`analysis_options.yaml`), `flutter test`, `clang-format`, the native tests, the same tests again under
+AddressSanitizer and UndefinedBehaviorSanitizer (any report fails), `clang-tidy` (`.clang-tidy`, warnings are
+errors) and `cppcheck`. The platform view plugin (`native/src/grabber_view.cc`) is compiled and checked when
+`IHS_SOURCE_DIR` points to an ivi-homescreen checkout (`shared/include` is enough; CMake writes the generated
+`ihs_export.h` as a no-op stand-in). CI checks out ivi-homescreen at the commit the CarNine package uses and sets
+`REQUIRE_IHS=1`, so the plugin is never skipped there. Tool paths can be set with `FLUTTER`, `CLANG_TIDY`,
+`CLANG_FORMAT` and `CPPCHECK`; `pip install clang-tidy clang-format cppcheck` in a venv is enough.
+
+CodeQL (`.github/workflows/codeql.yml`, `security-extended` queries) analyses the native code including the plugin
+on every push and weekly; findings are under Security → Code scanning.
 
 ## License
 

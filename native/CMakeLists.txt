@@ -70,4 +70,22 @@ if (IHS_BUILD_DIR)
                              ${IHS_BUILD_DIR}/shared/include)
   target_link_libraries(video_grabber_view PRIVATE vg_core ${_ihs_shared_so}
                         PkgConfig::GBM PkgConfig::LIBDRM Threads::Threads)
+elseif (IHS_SOURCE_DIR)
+  # Without a shell build: compile the plugin's sources only (no library), so
+  # compiler warnings, clang-tidy (compile_commands.json) and CodeQL see
+  # them too. ivi-homescreen's headers need its generated ihs_export.h; like
+  # ivi-homescreen's own test harnesses, a no-op one stands in for it.
+  set(_ihs_gen "${CMAKE_BINARY_DIR}/ihs_gen")
+  file(WRITE "${_ihs_gen}/ihs/ihs_export.h"
+       "#ifndef IHS_EXPORT_H\n#define IHS_EXPORT_H\n#define IHS_EXPORT\n#define IHS_NO_EXPORT\n#endif\n")
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(GBM REQUIRED IMPORTED_TARGET gbm)
+  pkg_check_modules(LIBDRM REQUIRED IMPORTED_TARGET libdrm)
+  find_package(Threads REQUIRED)
+
+  add_library(video_grabber_view_check OBJECT src/grabber_view.cc)
+  target_include_directories(video_grabber_view_check PRIVATE
+                             ${IHS_SOURCE_DIR}/shared/include ${_ihs_gen})
+  target_link_libraries(video_grabber_view_check PRIVATE vg_core
+                        PkgConfig::GBM PkgConfig::LIBDRM Threads::Threads)
 endif ()
