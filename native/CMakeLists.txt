@@ -34,6 +34,10 @@ if (BUILD_TESTING)
   add_executable(params_test test/params_test.cc)
   target_link_libraries(params_test vg_core)
   add_test(NAME params_test COMMAND params_test)
+  find_package(Threads REQUIRED)
+  add_executable(view_lifetime_test test/view_lifetime_test.cc)
+  target_link_libraries(view_lifetime_test Threads::Threads)
+  add_test(NAME view_lifetime_test COMMAND view_lifetime_test)
 endif ()
 
 # Platform view plugin for ivi-homescreen, built against a shell build
