@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
 
@@ -31,6 +32,7 @@
 #include "status.h"
 #include "uyvy.h"
 #include "v4l2_capture.h"
+#include "view_lifetime.h"
 
 namespace vg {
 namespace {
@@ -50,9 +52,15 @@ uint64_t NowMs() {
 std::mutex g_status_mutex;
 std::map<int32_t, Status> g_status;
 
-void PublishStatus(int32_t id, Status s) {
+// @stopped: a disposed view's worker may still run for a while (stuck in the
+// driver); it must not bring back the entry dispose dropped. Dispose sets the
+// flag before it takes the lock to drop the entry, so a publish either lands
+// before the drop or sees the flag.
+void PublishStatus(int32_t id, Status s, const std::atomic<bool>& stopped) {
   std::scoped_lock const lock(g_status_mutex);
-  g_status[id] = s;
+  if (!stopped.load()) {
+    g_status[id] = s;
+  }
 }
 
 void DropStatus(int32_t id) {
@@ -140,16 +148,15 @@ class GrabberView {
               CaptureConfig config)
       : id_(id), view_(view), drm_fd_(drm_fd), config_(std::move(config)) {}
 
-  ~GrabberView() { Stop(); }
+  GrabberView(const GrabberView&) = delete;
+  GrabberView& operator=(const GrabberView&) = delete;
+  GrabberView(GrabberView&&) = delete;
+  GrabberView& operator=(GrabberView&&) = delete;
 
-  void Start() {
-    PublishStatus(id_, Status::kConnecting);
-    thread_ = std::thread([this] { Run(); });
-  }
-
-  // After return no ihs_pv_submit runs any more (required by platform_view.h).
-  void Stop() {
-    stop_.store(true);
+  // Joins the worker and frees the buffers; may wait as long as the worker is
+  // stuck in the driver, so dispose runs it off the platform thread.
+  ~GrabberView() {
+    RequestStop();
     if (thread_.joinable()) {
       thread_.join();
       std::fprintf(stderr,
@@ -167,6 +174,20 @@ class GrabberView {
     }
   }
 
+  void Start() {
+    PublishStatus(id_, Status::kConnecting, stop_);
+    thread_ = std::thread([this] { Run(); });
+  }
+
+  // Returns at once. After return no ihs_pv_submit runs any more (required by
+  // platform_view.h): a submit that is running finishes first, later ones are
+  // kept out. The worker ends on its own, at the latest when the driver
+  // returns.
+  void RequestStop() {
+    stop_.store(true);
+    gate_.Close();
+  }
+
   void SetSuspended(bool suspended) { suspended_.store(suspended); }
   [[nodiscard]] int32_t id() const { return id_; }
 
@@ -178,7 +199,7 @@ class GrabberView {
     auto publish = [&] {
       if (tracker.status() != shown) {
         shown = tracker.status();
-        PublishStatus(id_, shown);
+        PublishStatus(id_, shown, stop_);
         std::fprintf(stderr, "[video_grabber] view %d: status %d %s\n", id_,
                      static_cast<int>(shown), cap.last_error().c_str());
       }
@@ -187,6 +208,9 @@ class GrabberView {
     while (!stop_.load()) {
       if (!cap.is_open()) {
         tracker.OnOpen(cap.Open(config_), NowMs());
+        if (stop_.load()) {
+          break;  // disposed while the driver held us: no buffers any more
+        }
         publish();
         if (!cap.is_open()) {
           Sleep(1000);
@@ -196,7 +220,7 @@ class GrabberView {
         if (!EnsureRing(cap.width(), OutputHeight(cap.height(), field_))) {
           std::fprintf(stderr, "[video_grabber] view %d: no dumb buffers\n",
                        id_);
-          PublishStatus(id_, Status::kError);
+          PublishStatus(id_, Status::kError, stop_);
           return;
         }
         std::fprintf(stderr, "[video_grabber] view %d: %s %ux%u -> %ux%u\n",
@@ -289,7 +313,11 @@ class GrabberView {
     frame.plane_stride[1] = b.pitch;
     frame.buffer_id = static_cast<uint32_t>(next_);
     int release = -1;
-    const int rc = ihs_pv_submit(view_, &frame, -1, &release);
+    int rc = IHS_PV_OK;
+    if (!gate_.Run([&] { rc = ihs_pv_submit(view_, &frame, -1, &release); })) {
+      ::close(fd);  // disposed meanwhile: the view must not be touched
+      return;
+    }
     if (rc == IHS_PV_OK && release >= 0) {
       b.release_fence = release;
     } else if (release >= 0) {
@@ -310,6 +338,7 @@ class GrabberView {
   std::thread thread_;
   std::atomic<bool> stop_{false};
   std::atomic<bool> suspended_{false};
+  SubmitGate gate_;
   DumbBuffer ring_[kRingSize];
   uint32_t ring_width_ = 0;
   uint32_t ring_height_ = 0;
@@ -321,11 +350,14 @@ class GrabberView {
   uint64_t broken_jpeg_ = 0;
 };
 
+// Runs on the platform thread and must not wait for the worker: stuck in a
+// hanging driver it took 9-14 s, and the interface took no input meanwhile
+// (jeep-pi, 2026-12-02). Joining and freeing happen in the background.
 void OnDispose(void* user_data) {
-  auto* v = static_cast<GrabberView*>(user_data);
-  const int32_t id = v->id();
-  delete v;  // Stop() joins the thread
-  DropStatus(id);
+  std::unique_ptr<GrabberView> v(static_cast<GrabberView*>(user_data));
+  v->RequestStop();
+  DropStatus(v->id());
+  DisposeInBackground(std::move(v));
 }
 
 void OnSuspended(void* user_data, uint8_t suspended) {
