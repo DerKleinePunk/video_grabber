@@ -16,14 +16,17 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 
 #include "ihs/platform_view.h"
@@ -53,6 +56,7 @@ std::mutex g_status_mutex;
 struct StatusEntry {
   Status status = Status::kConnecting;
   uint64_t shown_ms = 0;  // last frame that went to the screen (NowMs)
+  std::string error;      // why the status is what it is, may be empty
 };
 std::map<int32_t, StatusEntry> g_status;
 
@@ -64,10 +68,13 @@ constexpr uint64_t kNoSignalAfterMs = 1000;
 // driver); it must not bring back the entry dispose dropped. Dispose sets the
 // flag before it takes the lock to drop the entry, so a publish either lands
 // before the drop or sees the flag.
-void PublishStatus(int32_t id, Status s, const std::atomic<bool>& stopped) {
+void PublishStatus(int32_t id, Status s, const std::atomic<bool>& stopped,
+                   const std::string& error = std::string()) {
   std::scoped_lock const lock(g_status_mutex);
   if (!stopped.load()) {
-    g_status[id].status = s;
+    StatusEntry& e = g_status[id];
+    e.status = s;
+    e.error = error;
   }
 }
 
@@ -216,7 +223,10 @@ class GrabberView {
     auto publish = [&] {
       if (tracker.status() != shown) {
         shown = tracker.status();
-        PublishStatus(id_, shown, stop_);
+        const bool failed =
+            shown == Status::kError || shown == Status::kDeviceMissing;
+        PublishStatus(id_, shown, stop_,
+                      failed ? cap.last_error() : std::string());
         std::fprintf(stderr, "[video_grabber] view %d: status %d %s\n", id_,
                      static_cast<int>(shown), cap.last_error().c_str());
       }
@@ -237,7 +247,7 @@ class GrabberView {
         if (!EnsureRing(cap.width(), OutputHeight(cap.height(), field_))) {
           std::fprintf(stderr, "[video_grabber] view %d: no dumb buffers\n",
                        id_);
-          PublishStatus(id_, Status::kError, stop_);
+          PublishStatus(id_, Status::kError, stop_, "no dumb buffers");
           return;
         }
         std::fprintf(stderr, "[video_grabber] view %d: %s %ux%u -> %ux%u\n",
@@ -511,6 +521,26 @@ __attribute__((visibility("default"))) int32_t vg_status(int32_t view_id) {
   return static_cast<int32_t>(
       vg::EffectiveStatus(it->second.status, it->second.shown_ms, vg::NowMs(),
                           vg::kNoSignalAfterMs));
+}
+
+// Why view @view_id has its status (e.g. the errno text of the failed
+// open), NUL-terminated in @buf of @len bytes and cut to fit. Returns the
+// length of the whole text (0: none), -1 if the view does not exist (#6).
+__attribute__((visibility("default"))) int32_t vg_last_error(int32_t view_id,
+                                                             char* buf,
+                                                             int32_t len) {
+  std::scoped_lock const lock(vg::g_status_mutex);
+  const auto it = vg::g_status.find(view_id);
+  if (it == vg::g_status.end()) {
+    return -1;
+  }
+  const std::string& e = it->second.error;
+  if (buf != nullptr && len > 0) {
+    const size_t n = std::min(e.size(), static_cast<size_t>(len) - 1);
+    std::memcpy(buf, e.data(), n);
+    buf[n] = '\0';
+  }
+  return static_cast<int32_t>(e.size());
 }
 
 }  // extern "C"
