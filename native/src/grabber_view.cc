@@ -50,7 +50,15 @@ uint64_t NowMs() {
 // State per view id for vg_status(); the view itself lives in the registry
 // handle.
 std::mutex g_status_mutex;
-std::map<int32_t, Status> g_status;
+struct StatusEntry {
+  Status status = Status::kConnecting;
+  uint64_t shown_ms = 0;  // last frame that went to the screen (NowMs)
+};
+std::map<int32_t, StatusEntry> g_status;
+
+// A playing status older than this reads as no signal in vg_status(), also
+// while the worker is stuck in the driver (#4).
+constexpr uint64_t kNoSignalAfterMs = 1000;
 
 // @stopped: a disposed view's worker may still run for a while (stuck in the
 // driver); it must not bring back the entry dispose dropped. Dispose sets the
@@ -59,7 +67,16 @@ std::map<int32_t, Status> g_status;
 void PublishStatus(int32_t id, Status s, const std::atomic<bool>& stopped) {
   std::scoped_lock const lock(g_status_mutex);
   if (!stopped.load()) {
-    g_status[id] = s;
+    g_status[id].status = s;
+  }
+}
+
+// A frame of view @id went to the screen at @now_ms.
+void PublishShown(int32_t id, uint64_t now_ms,
+                  const std::atomic<bool>& stopped) {
+  std::scoped_lock const lock(g_status_mutex);
+  if (!stopped.load()) {
+    g_status[id].shown_ms = now_ms;
   }
 }
 
@@ -194,7 +211,7 @@ class GrabberView {
  private:
   void Run() {
     V4l2Capture cap(RealSys());
-    StatusTracker tracker;
+    StatusTracker tracker(kNoSignalAfterMs);
     Status shown = Status::kConnecting;
     auto publish = [&] {
       if (tracker.status() != shown) {
@@ -229,24 +246,36 @@ class GrabberView {
       }
       Frame f;
       const WaitResult r = cap.Wait(200, &f);
-      tracker.OnWait(r, NowMs());
-      publish();
+      const uint64_t now = NowMs();
+      tracker.OnWait(r, now);
       switch (r) {
-        case WaitResult::kFrame:
+        case WaitResult::kFrame: {
+          // Playing only for frames that reach the screen (#3). A suspended
+          // view shows nothing; a complete frame counts as healthy there.
+          bool shown_frame = false;
           if (!f.complete()) {
             ++incomplete_;
-          } else if (!suspended_.load()) {
-            Submit(f);
+          } else if (suspended_.load()) {
+            shown_frame = true;
+          } else {
+            shown_frame = Submit(f);
           }
           cap.Release(f);
+          if (shown_frame) {
+            tracker.OnShown(now);
+            PublishShown(id_, now, stop_);
+          }
           break;
+        }
         case WaitResult::kTimeout:
-          break;
         case WaitResult::kGone:
         case WaitResult::kError:
-          cap.Close();
-          Sleep(500);
           break;
+      }
+      publish();
+      if (r == WaitResult::kGone || r == WaitResult::kError) {
+        cap.Close();
+        Sleep(500);
       }
     }
   }
@@ -274,7 +303,8 @@ class GrabberView {
     return true;
   }
 
-  void Submit(const Frame& f) {
+  // True if the frame went to the shell.
+  bool Submit(const Frame& f) {
     DumbBuffer& b = ring_[next_];
     WaitRelease(&b, 40);
     const uint32_t h = ring_height_;
@@ -286,15 +316,15 @@ class GrabberView {
           std::fprintf(stderr, "[video_grabber] view %d: JPEG: %s\n", id_,
                        jpeg_.last_error().c_str());
         }
-        return;
+        return false;
       }
     } else if (!UyvyToNv16(f.data, f.stride, f.width, f.height, field_, b.map,
                            b.pitch, uv, b.pitch, f.packing)) {
-      return;
+      return false;
     }
     const int fd = ::dup(b.fd);
     if (fd < 0) {
-      return;
+      return false;
     }
     IhsFrame frame{};
     frame.struct_size = sizeof(frame);
@@ -316,7 +346,7 @@ class GrabberView {
     int rc = IHS_PV_OK;
     if (!gate_.Run([&] { rc = ihs_pv_submit(view_, &frame, -1, &release); })) {
       ::close(fd);  // disposed meanwhile: the view must not be touched
-      return;
+      return false;
     }
     if (rc == IHS_PV_OK && release >= 0) {
       b.release_fence = release;
@@ -329,6 +359,7 @@ class GrabberView {
       submit_error_logged_ = true;
     }
     next_ = (next_ + 1) % kRingSize;
+    return rc == IHS_PV_OK;
   }
 
   const int32_t id_;
@@ -474,7 +505,12 @@ __attribute__((visibility("default"))) int vg_register() {
 __attribute__((visibility("default"))) int32_t vg_status(int32_t view_id) {
   std::scoped_lock const lock(vg::g_status_mutex);
   const auto it = vg::g_status.find(view_id);
-  return it == vg::g_status.end() ? -1 : static_cast<int32_t>(it->second);
+  if (it == vg::g_status.end()) {
+    return -1;
+  }
+  return static_cast<int32_t>(
+      vg::EffectiveStatus(it->second.status, it->second.shown_ms, vg::NowMs(),
+                          vg::kNoSignalAfterMs));
 }
 
 }  // extern "C"
