@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:ffi' as ffi;
 import 'dart:io';
 
@@ -23,6 +24,10 @@ abstract class GrabberNativeApi {
   /// State of the view as a GrabberStatus index, -1 if it does not exist
   /// (yet).
   int status(int viewId);
+
+  /// Why the view has its state (e.g. "Device or resource busy"), null if
+  /// there is no reason or the library is too old to tell.
+  String? lastError(int viewId);
 }
 
 /// Where the library is looked up, in this order: VG_LIBRARY, then via
@@ -34,12 +39,25 @@ List<String> libraryCandidates(Map<String, String> environment) => [
   'lib/libvideo_grabber_view.so',
 ];
 
+// From libc, so the package needs no dependency on package:ffi.
+final ffi.Pointer<ffi.Void> Function(int) _malloc = ffi.DynamicLibrary.process()
+    .lookupFunction<
+      ffi.Pointer<ffi.Void> Function(ffi.Size),
+      ffi.Pointer<ffi.Void> Function(int)
+    >('malloc');
+final void Function(ffi.Pointer<ffi.Void>) _free = ffi.DynamicLibrary.process()
+    .lookupFunction<
+      ffi.Void Function(ffi.Pointer<ffi.Void>),
+      void Function(ffi.Pointer<ffi.Void>)
+    >('free');
+
 class FfiGrabberNativeApi implements GrabberNativeApi {
   FfiGrabberNativeApi({List<String>? candidates})
     : _candidates = candidates ?? libraryCandidates(Platform.environment);
 
   final List<String> _candidates;
   int Function(int)? _status;
+  int Function(int, ffi.Pointer<ffi.Uint8>, int)? _lastError;
   String? error;
 
   ffi.DynamicLibrary _open() {
@@ -63,6 +81,13 @@ class FfiGrabberNativeApi implements GrabberNativeApi {
           .lookupFunction<ffi.Int32 Function(ffi.Int32), int Function(int)>(
             'vg_status',
           );
+      if (lib.providesSymbol('vg_last_error')) {
+        _lastError = lib
+            .lookupFunction<
+              ffi.Int32 Function(ffi.Int32, ffi.Pointer<ffi.Uint8>, ffi.Int32),
+              int Function(int, ffi.Pointer<ffi.Uint8>, int)
+            >('vg_last_error');
+      }
       return true;
     } on Object catch (e) {
       error = '$e';
@@ -73,6 +98,23 @@ class FfiGrabberNativeApi implements GrabberNativeApi {
 
   @override
   int status(int viewId) => _status?.call(viewId) ?? -1;
+
+  @override
+  String? lastError(int viewId) {
+    final read = _lastError;
+    if (read == null) return null;
+    const size = 256;
+    final buf = _malloc(size).cast<ffi.Uint8>();
+    if (buf == ffi.nullptr) return null;
+    try {
+      final n = read(viewId, buf, size);
+      if (n <= 0) return null;
+      final bytes = buf.asTypedList(n < size ? n : size - 1);
+      return utf8.decode(bytes, allowMalformed: true);
+    } finally {
+      _free(buf.cast());
+    }
+  }
 }
 
 /// Picture source backed by the native platform view. The state comes from
@@ -94,8 +136,13 @@ class NativeGrabberSource implements GrabberSource {
     const GrabberState(GrabberStatus.connecting),
   );
   bool _registered = false;
+  bool _disposed = false;
   int? _viewId;
   Timer? _timer;
+
+  void _set(GrabberState next) {
+    if (!_disposed && next != _state.value) _state.value = next;
+  }
 
   @override
   ValueListenable<GrabberState> get state => _state;
@@ -117,18 +164,36 @@ class NativeGrabberSource implements GrabberSource {
   @visibleForTesting
   void poll() {
     final id = _viewId;
-    if (id == null) return;
+    if (id == null || _disposed) return;
     final raw = api.status(id);
+    if (raw == -1) {
+      // The view existed (attach) and is gone: its last state, possibly
+      // playing, must not stay on screen (#6).
+      _set(const GrabberState(GrabberStatus.error, error: 'view gone'));
+      return;
+    }
     if (raw < 0 || raw >= GrabberStatus.values.length) return;
-    final next = GrabberState(GrabberStatus.values[raw]);
-    if (next != _state.value) _state.value = next;
+    final status = GrabberStatus.values[raw];
+    final failed =
+        status == GrabberStatus.error || status == GrabberStatus.deviceMissing;
+    // The reason reaches the UI (#6): EBUSY, EACCES and "no dumb buffers"
+    // looked the same before.
+    _set(GrabberState(status, error: failed ? api.lastError(id) : null));
   }
 
   /// Called by the view once the native part has created it.
   @visibleForTesting
   void attach(int viewId) {
+    if (_disposed) return;
     _viewId = viewId;
     poll();
+  }
+
+  /// Called by the view when the native part could not create it.
+  @visibleForTesting
+  void creationFailed(Object error) {
+    debugPrint('[video_grabber] view not created: $error');
+    _set(GrabberState(GrabberStatus.error, error: 'view not created: $error'));
   }
 
   @override
@@ -158,10 +223,20 @@ class NativeGrabberSource implements GrabberSource {
               height: constraints.maxHeight * dpr,
             );
             unawaited(
-              controller.create().then((_) {
-                params.onPlatformViewCreated(params.id);
-                attach(params.id);
-              }),
+              controller.create().then(
+                (_) {
+                  // Disposed while create was on its way: the controller
+                  // sends dispose itself, nothing to attach (#5).
+                  if (controller.disposed) return;
+                  params.onPlatformViewCreated(params.id);
+                  attach(params.id);
+                },
+                // Before, the error was unhandled and "connecting" stayed
+                // for good (#6).
+                onError: (Object e) {
+                  if (!controller.disposed) creationFailed(e);
+                },
+              ),
             );
             return controller;
           },
@@ -172,6 +247,7 @@ class NativeGrabberSource implements GrabberSource {
 
   @override
   Future<void> dispose() async {
+    _disposed = true;
     await stop();
     _state.dispose();
   }
@@ -192,7 +268,11 @@ class _GrabberViewController extends PlatformViewController {
   final double width;
   final double height;
   bool _created = false;
+  bool _disposedFlag = false;
   Future<void>? _creation;
+
+  /// Whether [dispose] was called (also while create was on its way).
+  bool get disposed => _disposedFlag;
 
   @override
   int get viewId => id;
@@ -222,8 +302,20 @@ class _GrabberViewController extends PlatformViewController {
   @override
   Future<void> clearFocus() async {}
 
+  /// Also while create is still on its way: the native view exists once it
+  /// returns, and would otherwise keep the device open and streaming, so
+  /// every later view got EBUSY until the app restarted (#5).
   @override
   Future<void> dispose() async {
+    if (_disposedFlag) return;
+    _disposedFlag = true;
+    final creation = _creation;
+    if (creation == null) return;
+    try {
+      await creation;
+    } on Object {
+      return; // never created
+    }
     if (!_created) return;
     await SystemChannels.platform_views.invokeMethod<void>('dispose', {
       'id': id,

@@ -1,3 +1,7 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:video_grabber/src/grabber_source.dart';
 import 'package:video_grabber/src/native_grabber_source.dart';
@@ -16,6 +20,10 @@ class FakeApi implements GrabberNativeApi {
 
   @override
   int status(int viewId) => statuses[viewId] ?? -1;
+
+  final Map<int, String> errors = {};
+  @override
+  String? lastError(int viewId) => errors[viewId];
 }
 
 void main() {
@@ -45,10 +53,18 @@ void main() {
     api.statuses[7] = 3;
     source.poll();
     expect(source.state.value.status, GrabberStatus.deviceMissing);
+
+    // #6: the reason of an error reaches the UI.
+    api
+      ..statuses[7] = 4
+      ..errors[7] = 'Device or resource busy';
+    source.poll();
+    expect(source.state.value.status, GrabberStatus.error);
+    expect(source.state.value.error, 'Device or resource busy');
     await source.dispose();
   });
 
-  test('unknown values and a missing view change nothing', () async {
+  test('unknown values change nothing, a vanished view is an error', () async {
     final api = FakeApi();
     final source = NativeGrabberSource(api: api);
     await source.start();
@@ -57,9 +73,14 @@ void main() {
     api.statuses[1] = 99;
     source.attach(1);
     expect(source.state.value.status, GrabberStatus.connecting);
-    api.statuses[1] = -1;
+    api.statuses[1] = 1;
     source.poll();
-    expect(source.state.value.status, GrabberStatus.connecting);
+    expect(source.state.value.status, GrabberStatus.playing);
+    // #6: the view is gone; its last state (playing) must not stay.
+    api.statuses.remove(1);
+    source.poll();
+    expect(source.state.value.status, GrabberStatus.error);
+    expect(source.state.value.error, 'view gone');
     await source.dispose();
   });
 
@@ -103,5 +124,80 @@ void main() {
       'deviceMissing',
       'error',
     ]);
+  });
+
+  group('platform view creation', () {
+    late List<String> calls;
+    late Completer<void> created;
+    late bool failCreate;
+
+    setUp(() {
+      calls = [];
+      created = Completer<void>();
+      failCreate = false;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform_views, (c) async {
+            calls.add(c.method);
+            if (c.method == 'create') {
+              await created.future;
+              if (failCreate) {
+                throw PlatformException(code: 'error', message: 'no gbm');
+              }
+            }
+            return null;
+          });
+    });
+
+    tearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform_views, null);
+    });
+
+    Future<NativeGrabberSource> show(WidgetTester tester, FakeApi api) async {
+      final source = NativeGrabberSource(api: api);
+      await source.start();
+      await tester.pumpWidget(
+        MaterialApp(home: Builder(builder: source.buildPicture)),
+      );
+      await tester.pump();
+      return source;
+    }
+
+    testWidgets('left before create returned: dispose follows (#5)', (
+      tester,
+    ) async {
+      final api = FakeApi()..statuses[0] = 1;
+      final source = await show(tester, api);
+      expect(calls, ['create']);
+
+      // Reverse gear only passed through: the page goes at once.
+      await tester.pumpWidget(const MaterialApp(home: SizedBox()));
+      await source.dispose();
+      expect(calls, ['create'], reason: 'nothing to dispose yet');
+
+      created.complete();
+      // The channel answers outside the test's fake time.
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pumpAndSettle();
+      expect(calls, ['create', 'dispose']);
+    });
+
+    testWidgets('a failed create is an error, not connecting (#6)', (
+      tester,
+    ) async {
+      final source = await show(tester, FakeApi());
+      failCreate = true;
+      created.complete();
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 50)),
+      );
+      await tester.pumpAndSettle();
+      expect(source.state.value.status, GrabberStatus.error);
+      expect(source.state.value.error, contains('no gbm'));
+      await tester.pumpWidget(const SizedBox());
+      await source.dispose();
+    });
   });
 }
